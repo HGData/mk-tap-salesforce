@@ -334,6 +334,16 @@ class Salesforce:
         self._objects_config_cache = (objects_config, parsed)
         return parsed
 
+    def objects_in_pull_config(self) -> set[str]:
+        """Names of the objects the pull config asks for.
+
+        An entry with no columns asks for nothing: the load builds no table for it.
+        """
+        objects = self._object_config_list(self.pull_config_objects) if self.pull_config_objects else []
+        if not isinstance(objects, list):
+            return set()
+        return {obj.get("name") for obj in objects if isinstance(obj, dict) and obj.get("columns")}
+
     def _find_object_config(self, objects_config: str | list[dict], stream: str) -> dict | None:
         """Find the pull-config entry for the given stream, or None."""
         if not objects_config or not stream:

@@ -19,4 +19,4 @@ jobs:
         # xmltodict, which every module outside credentials.py imports.
         run: pip install -e . pytest pytest-mock
       - name: Run tests
-        run: pytest tests/test_credentials.py tests/test_row_filter.py -v
+        run: pytest tests/test_credentials.py tests/test_row_filter.py tests/test_optional_streams.py -v
