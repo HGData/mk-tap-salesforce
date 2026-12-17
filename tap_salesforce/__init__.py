@@ -137,7 +137,33 @@ def create_property_schema(field, mdata):
     return (property_schema, mdata)
 
 
-def do_discover(sf: Salesforce, streams: list[str]):
+def optional_streams_asked_for(sf: Salesforce, optional_streams: list[str]) -> list[str]:
+    """The optional objects that this customer's pull config names.
+
+    An optional object comes from a package only some customers install. It is pulled for
+    the customers whose pull config names it, spelled as in optional_streams_to_discover.
+    """
+    asked = sf.objects_in_pull_config()
+    return [name for name in optional_streams if name in asked]
+
+
+def warn_about_missing_streams(optional_streams: list[str], catalog: dict):
+    """Name the optional objects that were asked for and that discovery did not find.
+
+    Called when the sync starts and not from discovery, because Meltano shows what
+    discovery logs only when discovery fails.
+    """
+    discovered = {entry["stream"] for entry in catalog["streams"]}
+    for name in optional_streams:
+        if name not in discovered:
+            LOGGER.warning(
+                "Not pulling Salesforce object %s: the pull config asks for it, but discovery did "
+                "not find it. The org may not have it, or may hide it from our user.",
+                name,
+            )
+
+
+def do_discover(sf: Salesforce, streams: list[str], optional_streams: list[str]):
     """Wrapper around `_do_discover_impl` that surfaces exceptions via dogstatsd.
 
     Meltano captures the discover subprocess's stderr, so a raised exception is
@@ -146,7 +172,7 @@ def do_discover(sf: Salesforce, streams: list[str]):
     """
     set_phase("discover")
     try:
-        _do_discover_impl(sf, streams)
+        _do_discover_impl(sf, streams, optional_streams)
     except Exception as e:
         dogstatsd_count(
             "mdi.salesforce.api.discovery_errors",
@@ -156,7 +182,7 @@ def do_discover(sf: Salesforce, streams: list[str]):
         raise
 
 
-def _do_discover_impl(sf: Salesforce, streams: list[str]):  # noqa: C901
+def _do_discover_impl(sf: Salesforce, streams: list[str], optional_streams: list[str]):  # noqa: C901
     if not streams:
         """Describes a Salesforce instance's objects and generates a JSON schema for each field."""
         LOGGER.info("Start discovery for all streams")
@@ -164,6 +190,7 @@ def _do_discover_impl(sf: Salesforce, streams: list[str]):  # noqa: C901
         objects_to_discover = {o["name"] for o in global_description["sobjects"]}
         describe_calls_issued = 1
     else:
+        streams = [*streams, *(name for name in optional_streams if name not in streams)]
         LOGGER.info(f"Start discovery: {streams=}")
         objects_to_discover = streams
         describe_calls_issued = 0
@@ -196,7 +223,13 @@ def _do_discover_impl(sf: Salesforce, streams: list[str]):  # noqa: C901
         sobject_descriptions = sf.describe(batch)
         describe_calls_issued += 1
 
-        for subrequest_result in sobject_descriptions:
+        # The batch endpoint answers in the order it was asked.
+        for requested_name, subrequest_result in zip(batch, sobject_descriptions):
+            if requested_name in optional_streams and subrequest_result["statusCode"] == 404:
+                # The customer removed the package, or hides the object from our user.
+                # Their other objects still have to be pulled.
+                continue
+
             sobject_description = subrequest_result["result"]
             sobject_name = sobject_description["name"]
 
@@ -593,15 +626,17 @@ def main_impl():
             pull_config_objects=CONFIG.get("OBJECTS"),
         )
         sf.login()
+        optional_streams = optional_streams_asked_for(sf, CONFIG.get("optional_streams_to_discover") or [])
 
         if args.discover:
-            do_discover(sf, CONFIG.get("streams_to_discover", []))
+            do_discover(sf, CONFIG.get("streams_to_discover", []), optional_streams)
         elif args.properties or args.catalog:
             catalog = args.properties or args.catalog.to_dict()
             state = build_state(args.state, catalog)
             
             # Log sync start for observability
             log_sync_start(sf, catalog, CONFIG)
+            warn_about_missing_streams(optional_streams, catalog)
             
             do_sync(sf, catalog, state)
     except Exception as e:
